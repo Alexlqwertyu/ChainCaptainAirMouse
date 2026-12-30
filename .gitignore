@@ -1,0 +1,19 @@
+# Arduino / ESP32 build output
+build/
+*.o
+*.d
+*.a
+*.elf
+*.map
+*.bin
+*.hex
+
+# Local preview caches and serial captures
+asset-previews/
+*.log
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

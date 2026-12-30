@@ -33,16 +33,33 @@ static air::Motion motion;
 static air::PowerDoubleClick powerClick;
 
 // M5PM1 button registers. Firmware owns PWR double-click so the LCD can show
-// feedback; defaults are restored before M5.Power.powerOff().
+// feedback; defaults are restored before the PM1 shutdown command.
 static constexpr uint8_t kPm1Addr = 0x6E;
+static constexpr uint8_t kPm1IrqStatus3 = 0x42;
+static constexpr uint8_t kPm1BtnStatus = 0x48;
 static constexpr uint8_t kPm1BtnCfg1 = 0x49;
 static constexpr uint8_t kPm1BtnCfg2 = 0x4A;
+static constexpr uint8_t kPm1FactoryCfg1 = 0x2A;
+static constexpr uint8_t kPm1FactoryCfg2 = 0x00;
+static constexpr uint8_t kPm1SingleResetDis = 0x01;
+static constexpr uint8_t kPm1DoubleOffDis = 0x01;
+static constexpr uint8_t kPm1DblMask = 0b11 << 5;
+static constexpr uint8_t kPm1Dbl500ms = 0b10 << 5;
+static constexpr uint8_t kPm1DblFactory = 0b01 << 5;
+static constexpr int kPm1IrqPin = 14;
 static constexpr uint32_t kPm1I2cHz = 100000;
 static constexpr uint32_t kPowerOffHoldMs = 900;
-static uint8_t pm1BtnCfg1 = 0x2A;
-static uint8_t pm1BtnCfg2 = 0x00;
+static constexpr uint32_t kPm1RearmPeriodMs = 2000;
+static constexpr uint32_t kPwrClickMinMs = 12;
+static constexpr uint32_t kPwrClickMaxMs = 800;
+static uint8_t pm1BtnCfg1 = kPm1FactoryCfg1;
+static uint8_t pm1BtnCfg2 = kPm1FactoryCfg2;
 static bool pm1BtnSaved = false;
 static bool poweringOff = false;
+static bool pm1PwrDown = false;
+static uint32_t pm1PwrDownMs = 0;
+static uint32_t lastPwrClickMs = 0;
+static uint32_t lastPm1ArmMs = 0;
 
 static bool imuReady = false;
 static bool calibrated = false;
@@ -838,25 +855,147 @@ static bool writePm1(uint8_t reg, uint8_t value) {
   return M5.In_I2C.writeRegister8(kPm1Addr, reg, value, kPm1I2cHz);
 }
 
+static void snapshotPm1Baseline(uint8_t cfg1, uint8_t cfg2) {
+  // Firmware ownership bits are not factory defaults. A later boot must not
+  // save an already-modified PM1 config and then restore that modified value.
+  const bool leftover = (cfg1 & kPm1SingleResetDis) || (cfg2 & kPm1DoubleOffDis);
+  pm1BtnCfg1 = static_cast<uint8_t>(cfg1 & ~kPm1SingleResetDis);
+  pm1BtnCfg2 = static_cast<uint8_t>(cfg2 & ~kPm1DoubleOffDis);
+  if (leftover && (pm1BtnCfg1 & kPm1DblMask) == kPm1Dbl500ms) {
+    pm1BtnCfg1 = static_cast<uint8_t>((pm1BtnCfg1 & ~kPm1DblMask) | kPm1DblFactory);
+  }
+  if (pm1BtnCfg1 == 0 && pm1BtnCfg2 == 0) {
+    pm1BtnCfg1 = kPm1FactoryCfg1;
+    pm1BtnCfg2 = kPm1FactoryCfg2;
+  }
+  pm1BtnSaved = true;
+}
+
 static bool configurePm1PowerButton(bool firmwareOwns) {
   uint8_t cfg1 = 0;
   uint8_t cfg2 = 0;
   if (!readPm1(kPm1BtnCfg1, &cfg1) || !readPm1(kPm1BtnCfg2, &cfg2)) return false;
   if (firmwareOwns) {
-    if (!pm1BtnSaved) {
-      pm1BtnCfg1 = cfg1;
-      pm1BtnCfg2 = cfg2;
-      pm1BtnSaved = true;
-    }
+    snapshotPm1Baseline(cfg1, cfg2);
     // Single-click must not reset, otherwise the second click never arrives.
     // 500 ms matches kPowerDoubleClickMs (PM1 DBL bits 10 = 500 ms).
-    cfg1 = static_cast<uint8_t>((cfg1 | 0x01) & ~(0b11 << 5) | (0b10 << 5));
-    cfg2 = static_cast<uint8_t>(cfg2 | 0x01);
+    cfg1 = static_cast<uint8_t>((cfg1 | kPm1SingleResetDis) & ~kPm1DblMask | kPm1Dbl500ms);
+    cfg2 = static_cast<uint8_t>(cfg2 | kPm1DoubleOffDis);
   } else if (pm1BtnSaved) {
     cfg1 = pm1BtnCfg1;
     cfg2 = pm1BtnCfg2;
+  } else {
+    cfg1 = kPm1FactoryCfg1;
+    cfg2 = kPm1FactoryCfg2;
   }
   return writePm1(kPm1BtnCfg1, cfg1) && writePm1(kPm1BtnCfg2, cfg2);
+}
+
+static bool armPm1PowerIrq() {
+  // Chain Captain routes PM1 G1 (IRQOUT) to ESP32 GPIO14. If no PM1 GPIO is
+  // configured as IRQ, the chip auto-clears IRQ Status 3 and BtnPWR clicks vanish.
+  auto& pm1 = M5.Power.M5pm1;
+  bool ok = pm1.setGPIOMode(m5::M5PM1_Class::gpio1, m5::M5PM1_Class::output);
+  ok = pm1.setGPIODrive(m5::M5PM1_Class::gpio1, m5::M5PM1_Class::push_pull) && ok;
+  ok = pm1.setGPIOPull(m5::M5PM1_Class::gpio1, m5::M5PM1_Class::pull_up) && ok;
+  ok = pm1.setGPIOOutput(m5::M5PM1_Class::gpio1, true) && ok;
+  ok = pm1.setGPIOFunction(m5::M5PM1_Class::gpio1, m5::M5PM1_Class::irq) && ok;
+  pinMode(kPm1IrqPin, INPUT_PULLUP);
+  return ok;
+}
+
+static bool pollPm1PwrClicked() {
+  uint8_t status = 0;
+  if (!readPm1(kPm1BtnStatus, &status)) return false;
+  const bool pressed = (status & 0x01) != 0;
+  const uint32_t now = millis();
+  bool clicked = false;
+  if (pressed && !pm1PwrDown) {
+    pm1PwrDownMs = now;
+  } else if (!pressed && pm1PwrDown) {
+    const uint32_t held = now - pm1PwrDownMs;
+    clicked = held >= kPwrClickMinMs && held < kPwrClickMaxMs;
+  }
+  pm1PwrDown = pressed;
+  return clicked;
+}
+
+static bool readPwrClicked() {
+  const bool m5Clicked = M5.BtnPWR.wasClicked();
+  const bool rawClicked = pollPm1PwrClicked();
+  const uint32_t now = millis();
+  bool clicked = m5Clicked;
+  if (!clicked && rawClicked && (lastPwrClickMs == 0 || now - lastPwrClickMs > 40)) {
+    clicked = true;
+  }
+  if (clicked) lastPwrClickMs = now;
+  return clicked;
+}
+
+static void logPm1PowerState(const char* tag) {
+  uint8_t cfg1 = 0;
+  uint8_t cfg2 = 0;
+  uint8_t irq3 = 0;
+  uint8_t btn = 0;
+  const bool cfgOk = readPm1(kPm1BtnCfg1, &cfg1) && readPm1(kPm1BtnCfg2, &cfg2);
+  readPm1(kPm1IrqStatus3, &irq3);
+  readPm1(kPm1BtnStatus, &btn);
+  logLine("%s PM1 cfg1=0x%02X cfg2=0x%02X irq3=0x%02X btn=0x%02X wake=0x%02X saved=0x%02X/0x%02X ok=%d\n",
+          tag, cfg1, cfg2, irq3, btn, M5.Power.M5pm1.getWakeSource(), pm1BtnCfg1, pm1BtnCfg2,
+          cfgOk ? 1 : 0);
+}
+
+static void recoverFromUsbKeepAlive() {
+  logLine("USB keep-alive: waiting for PWR to restart\n");
+  M5.Display.sleep();
+
+  // Drop the remainder of the shutdown gesture before watching for a new press.
+  uint32_t releasedAt = 0;
+  while (true) {
+    uint8_t status = 0;
+    const bool pressed = readPm1(kPm1BtnStatus, &status) && (status & 0x01);
+    if (!pressed) {
+      if (releasedAt == 0) releasedAt = millis();
+      if (millis() - releasedAt >= 40) break;
+    } else {
+      releasedAt = 0;
+    }
+    delay(10);
+  }
+
+  bool down = false;
+  uint32_t downMs = 0;
+  uint8_t clicks = 0;
+  uint32_t lastClickMs = 0;
+  while (true) {
+    uint8_t status = 0;
+    if (readPm1(kPm1BtnStatus, &status)) {
+      const bool pressed = (status & 0x01) != 0;
+      const uint32_t now = millis();
+      if (pressed && !down) {
+        downMs = now;
+      } else if (!pressed && down) {
+        const uint32_t held = now - downMs;
+        if (held >= kPwrClickMinMs && held < kPwrClickMaxMs) {
+          if (clicks && now - lastClickMs <= air::kPowerDoubleClickMs) {
+            logLine("USB keep-alive: PWR double-click, shutting down again\n");
+            configurePm1PowerButton(false);
+            M5.Power.M5pm1.powerOff();
+            clicks = 0;
+          } else {
+            clicks = 1;
+            lastClickMs = now;
+          }
+        }
+      }
+      down = pressed;
+      if (clicks && !down && millis() - lastClickMs > air::kPowerDoubleClickMs) {
+        logLine("USB keep-alive: PWR click, restarting\n");
+        ESP.restart();
+      }
+    }
+    delay(10);
+  }
 }
 
 static void requestPowerOff() {
@@ -875,19 +1014,30 @@ static void requestPowerOff() {
   }
   delay(kPowerOffHoldMs);
   configurePm1PowerButton(false);
-  M5.Power.powerOff();
-  // USB power can keep the MCU alive after PM1 shutdown.
-  M5.Display.sleep();
-  while (true) delay(1000);
+  // Use the PM1 shutdown command directly. M5.Power.powerOff() also enters
+  // ESP deep sleep, which USB can leave stranded with no PWR wake source.
+  for (int retry = 0; retry < 3; ++retry) {
+    if (M5.Power.M5pm1.powerOff()) break;
+    delay(10);
+  }
+  delay(200);
+  recoverFromUsbKeepAlive();
 }
 
 static void servicePowerKey() {
   if (poweringOff) return;
   // M5.update() already consumed getPekPress(); the double-click flag remains.
   const bool hardwareDouble = M5.Power.M5pm1.wasPekDoubleClicked();
-  if (powerClick.update(millis(), M5.BtnPWR.wasClicked(), hardwareDouble)) {
+  if (powerClick.update(millis(), readPwrClicked(), hardwareDouble)) {
     requestPowerOff();
   }
+}
+
+static void rearmPm1PowerKey(uint32_t now) {
+  if (now - lastPm1ArmMs < kPm1RearmPeriodMs) return;
+  lastPm1ArmMs = now;
+  armPm1PowerIrq();
+  configurePm1PowerButton(true);
 }
 
 void setup() {
@@ -905,9 +1055,14 @@ void setup() {
   cfg.internal_spk = false;
   cfg.internal_mic = false;
   M5.begin(cfg);
+  if (!armPm1PowerIrq()) {
+    logLine("PM1 IRQ arm failed; PWR clicks will use button-status polling\n");
+  }
   if (!configurePm1PowerButton(true)) {
     logLine("PM1 power-key config failed; hardware double-click may still power off\n");
   }
+  lastPm1ArmMs = millis();
+  logPm1PowerState("boot");
 
   logLine("board=%d display=%dx%d psram=%u\n", (int)M5.getBoard(), M5.Display.width(),
           M5.Display.height(), (unsigned)ESP.getPsramSize());
@@ -953,6 +1108,7 @@ void setup() {
   }
 
   logLine("setup complete: %s\n", bleStatus());
+  logPm1PowerState("setup");
 }
 
 void loop() {
@@ -967,6 +1123,7 @@ void loop() {
   M5.update();
   servicePowerKey();
   if (poweringOff) return;
+  rearmPm1PowerKey(millis());
   const bool wasScrolling = controls.scroll;
   // Physical PREV is BtnB and NEXT is BtnC. Pass NEXT as the right/scroll
   // button and PREV as freeze, so the two side-key functions are swapped.
@@ -1022,6 +1179,11 @@ void loop() {
   if (now - lastUiMs >= kUiPeriodMs) {
     lastUiMs = now;
     drawUi();
+  }
+  static bool pm1Logged = false;
+  if (!pm1Logged && Serial) {
+    pm1Logged = true;
+    logPm1PowerState("run");
   }
   if (now - lastSerialImuMs >= kSerialImuPeriodMs) {
     lastSerialImuMs = now;

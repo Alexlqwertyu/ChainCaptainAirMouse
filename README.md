@@ -2,7 +2,7 @@
 
 在 M5Stack Chain Captain（C160）上运行的 BLE HID 鼠标固件。光标由 BMI270 陀螺仪角速度积分得到；加速度计用于静止判定、重力参考和手腕滚转补偿。电脑端按标准蓝牙鼠标识别，无需自定义驱动。
 
-本目录是独立工程。`build_flash.ps1` **默认只编译**，无需接板。烧录会替换板上的固件和分区表；本工程不修改 `D:\ESP32\ChainCaptainGotchi` 中的文件。
+本目录是独立工程。`build_flash.ps1` **默认只编译**，无需接板。烧录会替换板上的固件和分区表；本工程不修改 ChainCaptainGotchi 工程中的文件。
 
 ## 硬件
 
@@ -53,10 +53,9 @@ M5Unified 已在 `getImuData()` 中把 Chain Captain 的 BMI270 轴变换为板�
 
 ## 仅编译（默认）
 
-在 PowerShell 中运行：
+在 PowerShell 中进入已克隆的仓库目录后运行：
 
 ```powershell
-Set-Location D:\ESP32\ChainCaptainAirMouse
 .\build_flash.ps1
 ```
 
@@ -67,12 +66,12 @@ Set-Location D:\ESP32\ChainCaptainAirMouse
 | `$env:TEMP\ChainCaptainAirMouse-build\ChainCaptainAirMouse.ino.bin` | 应用镜像，对应本分区表的 `app0`（`0x10000`），不能当作整片镜像 |
 | `$env:TEMP\ChainCaptainAirMouse-build\ChainCaptainAirMouse.ino.merged.bin` | 从地址 0 起的 16 MB 合并镜像，含引导程序、分区表、`boot_app0` 和应用；填充区可能覆盖 NVS 等数据，不用于常规升级 |
 
-本机使用 Arduino CLI 1.6.0、M5Stack ESP32 3.3.10、M5Unified 0.3.2 和 M5GFX 0.3.2。等价的手动编译命令：
+本机使用 Arduino CLI 1.6.0、M5Stack ESP32 3.3.10、M5Unified 0.3.2 和 M5GFX 0.3.2。等价的手动编译命令（在已克隆的仓库目录中执行，使用 PATH 上的 Arduino CLI）：
 
 ```powershell
-$cli = "D:\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
+$cli = "arduino-cli"
 $fqbn = "m5stack:esp32:m5stack_chain_captain:PSRAM=opi,USBMode=hwcdc,CDCOnBoot=cdc,PartitionScheme=default_8MB,UploadSpeed=921600,EraseFlash=none"
-& $cli compile --fqbn $fqbn --build-property build.flash_size=16MB --build-path "$env:TEMP\ChainCaptainAirMouse-build" D:\ESP32\ChainCaptainAirMouse
+& $cli compile --fqbn $fqbn --build-property build.flash_size=16MB --build-path "$env:TEMP\ChainCaptainAirMouse-build" .
 ```
 
 该板没有 FlashMode / FlashFreq / FlashSize 菜单。板级 `boot=qio`，生成的 `flash_args` 为 `dio`、80 MHz、16 MB。必须选择 OPI PSRAM；`build.flash_size=16MB` 覆盖默认的 4 MB。`default_8MB` 是分区布局，单个应用槽上限 3,342,336 字节，不表示芯片只有 8 MB。`--build-property` 只用于编译，不能传给本机 CLI 的 `upload`。
@@ -81,17 +80,15 @@ $fqbn = "m5stack:esp32:m5stack_chain_captain:PSRAM=opi,USBMode=hwcdc,CDCOnBoot=c
 
 两组测试均不接板。Arduino 编译固件时不会自动执行它们。
 
-**按键、移动和校准**：在 Visual Studio 的 **x64 Native Tools Command Prompt**（`cmd.exe`，不是 PowerShell）中执行。测试含组合键、连接切换、按键释放重试、单击时序、运动方向及校准判定。不要定义 `NDEBUG`，否则 `assert` 将失效。
+**按键、移动和校准**：在 Visual Studio 的 **x64 Native Tools Command Prompt**（`cmd.exe`，不是 PowerShell）中进入已克隆的仓库目录后执行。测试含组合键、连接切换、按键释放重试、单击时序、运动方向及校准判定。不要定义 `NDEBUG`，否则 `assert` 将失效。
 
 ```bat
-cd /d D:\ESP32\ChainCaptainAirMouse
 cl /nologo /std:c++17 /W4 /WX /EHsc tests\air_mouse_logic_test.cpp /Fo"%TEMP%\air_mouse_logic_test.obj" /Fe"%TEMP%\air_mouse_logic_test.exe" && "%TEMP%\air_mouse_logic_test.exe"
 ```
 
-**BLE HID 编译期断言**：在 PowerShell 中执行。脚本使用本机 M5Stack 3.3.10 的 ESP32-S3 工具链，以 `-fsyntax-only` 检查报告布局、加密和订阅顺序、认证超时及重连状态；不模拟真实蓝牙通信。
+**BLE HID 编译期断言**：在 PowerShell 中进入已克隆的仓库目录后执行。脚本使用本机 M5Stack 3.3.10 的 ESP32-S3 工具链，以 `-fsyntax-only` 检查报告布局、加密和订阅顺序、认证超时及重连状态；不模拟真实蓝牙通信。
 
 ```powershell
-Set-Location D:\ESP32\ChainCaptainAirMouse
 .\tests\test_ble_hid_mouse.ps1
 ```
 
